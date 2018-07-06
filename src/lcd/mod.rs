@@ -5,6 +5,10 @@ use self::pixel_iterator::PixelIterator;
 use memory::{VideoMemory, locations};
 use super::bit_ops::BitGetSet;
 
+
+
+
+
 pub struct LCD {
     update_time: u64,
     enabled: bool,
