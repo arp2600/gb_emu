@@ -1,94 +1,26 @@
-use super::bit_ops::BitGetSet;
+pub mod io_regs;
+pub mod locations;
+pub mod joypad;
+mod video_memory;
+mod sizes;
+use bit_ops::BitGetSet;
 use cartridge::Cartridge;
-use memory_values::*;
-
-pub struct JoyPad {
-    buttons: u8,
-    directions: u8,
-    // 0x20 for for buttons, 0x10 for directions
-    // 0x30 and 0x00 ???
-    selection: u8,
-}
-
-fn set_bit(x: u8, bit: u8, state: bool) -> u8 {
-    if state {
-        x | (0b1 << bit)
-    } else {
-        x & !(0b1 << bit)
-    }
-}
-
-impl JoyPad {
-    pub fn set_a(&mut self, state: bool) {
-        self.buttons = set_bit(self.buttons, 0, !state);
-    }
-
-    pub fn set_b(&mut self, state: bool) {
-        self.buttons = set_bit(self.buttons, 1, !state);
-    }
-
-    pub fn set_select(&mut self, state: bool) {
-        self.buttons = set_bit(self.buttons, 2, !state);
-    }
-
-    pub fn set_start(&mut self, state: bool) {
-        self.buttons = set_bit(self.buttons, 3, !state);
-    }
-
-    pub fn set_right(&mut self, state: bool) {
-        self.directions = set_bit(self.directions, 0, !state);
-    }
-
-    pub fn set_left(&mut self, state: bool) {
-        self.directions = set_bit(self.directions, 1, !state);
-    }
-
-    pub fn set_up(&mut self, state: bool) {
-        self.directions = set_bit(self.directions, 2, !state);
-    }
-
-    pub fn set_down(&mut self, state: bool) {
-        self.directions = set_bit(self.directions, 3, !state);
-    }
-
-    fn new() -> JoyPad {
-        JoyPad {
-            buttons: 0x0f,
-            directions: 0x0f,
-            selection: 0x30,
-        }
-    }
-
-    fn set_u8(&mut self, value: u8) {
-        self.selection = value & 0b0011_0000;
-    }
-
-    fn get_u8(&self) -> u8 {
-        let p14 = self.selection.get_bit(4);
-        let p15 = self.selection.get_bit(5);
-
-        if !p15 && p14 {
-            0b1100_1111 & self.buttons
-        } else if p15 && !p14 {
-            0b1100_1111 & self.directions
-        } else {
-            0b1100_1111
-        }
-    }
-}
+use self::locations::*;
+pub use self::video_memory::VideoMemory;
+pub use self::joypad::JoyPad;
 
 pub struct Memory {
     boot_rom: Vec<u8>,
     boot_rom_enabled: bool,
     cartridge: Cartridge,
-    vram: [u8; VRAM_SIZE],
+    vram: VideoMemory,
     wram: [u8; WRAM_SIZE],
-    oam: [u8; OAM_SIZE],
     io: [u8; IO_SIZE],
     hram: [u8; HRAM_SIZE],
     interrupt_enable_register: u8,
     serial_data: Vec<u8>,
     joypad: JoyPad,
+    interrupt_flag: u8,
 }
 
 impl Memory {
@@ -98,18 +30,18 @@ impl Memory {
             boot_rom_enabled: true,
             cartridge,
             hram: [0; HRAM_SIZE],
-            vram: [0; VRAM_SIZE],
+            vram: VideoMemory::new(),
             wram: [0; WRAM_SIZE],
-            oam: [0; OAM_SIZE],
             io: [0; IO_SIZE],
             interrupt_enable_register: 0,
             serial_data: Vec::new(),
             joypad: JoyPad::new(),
+            interrupt_flag: 0,
         }
     }
 
-    pub fn set_stat(&mut self, value: u8) {
-        self.io[io_regs::STAT - IO_START] = value;
+    pub fn get_video_memory(&mut self) -> &mut VideoMemory {
+        &mut self.vram
     }
 
     pub fn get_joypad(&mut self) -> &mut JoyPad {
@@ -132,45 +64,59 @@ impl Memory {
         }
     }
 
-    fn set_io_indexed(&mut self, index: usize, value: u8) {
+    pub fn get_io(&self, index: usize) -> u8 {
+        match index {
+            io_regs::IE => self.interrupt_enable_register,
+            io_regs::JOYP => self.joypad.get_u8(),
+            io_regs::LCDC => self.vram.regs.lcdc,
+            io_regs::LY => self.vram.regs.ly,
+            io_regs::LYC => self.vram.regs.lyc,
+            io_regs::STAT => self.vram.regs.stat,
+            io_regs::SCY => self.vram.regs.scy,
+            io_regs::BGP => self.vram.regs.bgp,
+            io_regs::OBP0 => self.vram.regs.obp0,
+            io_regs::OBP1 => self.vram.regs.obp1,
+            io_regs::IF => {
+                let mut x = self.interrupt_flag;
+                if self.vram.regs.vblank_interrupt_enabled {
+                    x = x.set_bit(0);
+                }
+                x
+            }
+            _ => {
+                // eprintln!("warning: reading from placeholder io {:#06x}", index);
+                self.io[index - IO_START]
+            }
+        }
+    }
+
+    pub fn set_io(&mut self, index: usize, value: u8) {
         match index {
             io_regs::JOYP => self.joypad.set_u8(value),
             io_regs::DMA => self.dma_transfer(value),
-            0xff01 => self.serial_data.push(value),
-            0xff50 => self.boot_rom_enabled = false,
-            _ => (),
-        }
-
-        if index == io_regs::STAT {
-            self.io[index - IO_START] = value & 0b0111_1000;
-        } else {
-            self.io[index - IO_START] = value;
-        }
-    }
-
-    fn get_io_indexed(&self, index: usize) -> u8 {
-        let value = self.io[index - IO_START];
-        match index {
-            io_regs::JOYP => self.joypad.get_u8(),
-            _ => value,
-        }
-    }
-
-    pub fn get_io(&self, reg: usize) -> u8 {
-        match reg {
-            // IoRegs is not in normal io range
-            // so is not accessible in get_io_indexed
-            io_regs::IE => self.interrupt_enable_register,
-            _ => self.get_io_indexed(reg as usize),
-        }
-    }
-
-    pub fn set_io(&mut self, reg: usize, value: u8) {
-        match reg {
-            // IoRegs is not in normal io range
-            // so is not accessible in set_io_indexed
             io_regs::IE => self.interrupt_enable_register = value,
-            _ => self.set_io_indexed(reg as usize, value),
+            io_regs::SB => self.serial_data.push(value),
+            io_regs::BOOT_ROM_DISABLE => self.boot_rom_enabled = false,
+            io_regs::STAT => {
+                let stat = self.vram.regs.stat;
+                let new_stat = (stat & 0b0111) | (value & 0b0111_1000);
+                self.vram.regs.stat = new_stat;
+            }
+            io_regs::LCDC => self.vram.regs.lcdc = value,
+            io_regs::LY => self.vram.regs.ly = value,
+            io_regs::LYC => self.vram.regs.lyc = value,
+            io_regs::SCY => self.vram.regs.scy = value,
+            io_regs::BGP => self.vram.regs.bgp = value,
+            io_regs::OBP0 => self.vram.regs.obp0 = value,
+            io_regs::OBP1 => self.vram.regs.obp1 = value,
+            io_regs::IF => {
+                self.interrupt_flag = value & 0b1111_1110;
+                self.vram.regs.vblank_interrupt_enabled = (value & 1) != 0;
+            }
+            _ => {
+                // eprintln!("warning: writing to placeholder io {:#06x}", index);
+                self.io[index - IO_START] = value;
+            }
         }
     }
 
@@ -179,16 +125,16 @@ impl Memory {
         match index {
             ROM_0_START...ROM_0_END => (),
             ROM_N_START...ROM_N_END => (),
-            VRAM_START...VRAM_END => self.vram[index - VRAM_START] = value,
+            VRAM_START...VRAM_END => self.vram[index] = value,
             EXRAM_START...EXRAM_END => unimplemented!(),
             WRAM_START...WRAM_END => self.wram[index - WRAM_START] = value,
             WRAM_ECHO_START...WRAM_ECHO_END => {
                 self.wram[index - WRAM_ECHO_START] = value;
             }
             OAM_START...OAM_END => {
-                self.oam[index - OAM_START] = value;
+                self.vram[index] = value;
             }
-            IO_START...IO_END => self.set_io_indexed(index, value),
+            IO_START...IO_END => self.set_io(index, value),
             HRAM_START...HRAM_END => self.hram[index - HRAM_START] = value,
             INTERRUPT_ENABLE_REG => {
                 self.interrupt_enable_register = value;
@@ -210,12 +156,12 @@ impl Memory {
             x if self.is_valid_boot_rom_index(x) => self.boot_rom[x],
             ROM_0_START...ROM_0_END => self.cartridge.get_u8(index),
             ROM_N_START...ROM_N_END => self.cartridge.get_u8(index),
-            VRAM_START...VRAM_END => self.vram[index - VRAM_START],
+            VRAM_START...VRAM_END => self.vram[index],
             EXRAM_START...EXRAM_END => unimplemented!(),
             WRAM_START...WRAM_END => self.wram[index - WRAM_START],
             WRAM_ECHO_START...WRAM_ECHO_END => self.wram[index - WRAM_ECHO_START],
-            OAM_START...OAM_END => self.oam[index - OAM_START],
-            IO_START...IO_END => self.get_io_indexed(index),
+            OAM_START...OAM_END => self.vram[index],
+            IO_START...IO_END => self.get_io(index),
             HRAM_START...HRAM_END => self.hram[index - HRAM_START],
             INTERRUPT_ENABLE_REG => self.interrupt_enable_register,
             x => {
@@ -231,11 +177,11 @@ impl Memory {
             x if self.is_valid_boot_rom_index(x) => get_u16(&self.boot_rom, index),
             ROM_0_START...ROM_0_END => self.cartridge.get_u16(index),
             ROM_N_START...ROM_N_END => self.cartridge.get_u16(index),
-            VRAM_START...VRAM_END => get_u16(&self.vram, index - VRAM_START),
+            VRAM_START...VRAM_END => self.vram.get_u16(index),
             EXRAM_START...EXRAM_END => unimplemented!(),
             WRAM_START...WRAM_END => get_u16(&self.wram, index - WRAM_START),
             WRAM_ECHO_START...WRAM_ECHO_END => get_u16(&self.wram, index - WRAM_ECHO_START),
-            OAM_START...OAM_END => get_u16(&self.oam, index - OAM_START),
+            OAM_START...OAM_END => self.vram.get_u16(index),
             HRAM_START...HRAM_END => get_u16(&self.hram, index - HRAM_START),
             INTERRUPT_ENABLE_REG => unimplemented!(),
             x => {
@@ -251,7 +197,7 @@ impl Memory {
             ROM_0_START...ROM_0_END => bad_write_panic(index),
             ROM_N_START...ROM_N_END => bad_write_panic(index),
             VRAM_START...VRAM_END => {
-                set_u16(&mut self.vram, index - VRAM_START, value);
+                self.vram.set_u16(index, value);
             }
             EXRAM_START...EXRAM_END => unimplemented!(),
             WRAM_START...WRAM_END => {
@@ -264,7 +210,7 @@ impl Memory {
                 if value != 0 {
                     println!("OAM {:#06x} set to {:#06x}", index, value);
                 }
-                set_u16(&mut self.oam, index - OAM_START, value);
+                self.vram.set_u16(index, value);
             }
             HRAM_START...HRAM_END => {
                 set_u16(&mut self.hram, index - HRAM_START, value);
